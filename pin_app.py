@@ -52,32 +52,43 @@ def directory_entries(record):
             yield body[i:i + length]
         i += length
 
+# read all aids from the card and return a list of (label, aid_hex) tuples, best priority first
+# def list_applications(hcard, proto):
+#     """Return [(label, aid_hex)], best priority first."""
+#     found = []
+#     fci = select(hcard, proto, b"1PAY.SYS.DDF01")
+#     sfi = emv.find_tag(fci, 0x88) if fci else None
+#     if sfi:
+#         for rec in range(1, 17):
+#             data, s1, s2 = emv.transmit(
+#                 hcard, proto, bytes([0, 0xB2, rec, (sfi[0] << 3) | 4, 0]))
+#             if (s1, s2) != (0x90, 0x00):
+#                 break
+#             for entry in directory_entries(data):
+#                 aid = emv.find_tag(entry, 0x4F)
+#                 if aid:
+#                     label = (emv.find_tag(entry, 0x50) or b"").decode("latin-1")
+#                     prio = (emv.find_tag(entry, 0x87) or b"\x0f")[0] & 0x0F
+#                     found.append((prio or 15, label or aid.hex().upper(),
+#                                   aid.hex().upper()))
+#     if not found:  # no directory: try the AIDs we know
+#         for hex_aid in AIDS:
+#             if select(hcard, proto, bytes.fromhex(hex_aid)) is not None:
+#                 found.append((15, hex_aid, hex_aid))
+#     if not found:
+#         raise RuntimeError("No supported application on this card")
+#     return [(label, aid) for _, label, aid in sorted(found, key=lambda f: f[0])]
 
+
+# livret epargne aid
+LIVRET_AID = bytes.fromhex("A000000520")
+
+# read only cnap
 def list_applications(hcard, proto):
-    """Return [(label, aid_hex)], best priority first."""
-    found = []
-    fci = select(hcard, proto, b"1PAY.SYS.DDF01")
-    sfi = emv.find_tag(fci, 0x88) if fci else None
-    if sfi:
-        for rec in range(1, 17):
-            data, s1, s2 = emv.transmit(
-                hcard, proto, bytes([0, 0xB2, rec, (sfi[0] << 3) | 4, 0]))
-            if (s1, s2) != (0x90, 0x00):
-                break
-            for entry in directory_entries(data):
-                aid = emv.find_tag(entry, 0x4F)
-                if aid:
-                    label = (emv.find_tag(entry, 0x50) or b"").decode("latin-1")
-                    prio = (emv.find_tag(entry, 0x87) or b"\x0f")[0] & 0x0F
-                    found.append((prio or 15, label or aid.hex().upper(),
-                                  aid.hex().upper()))
-    if not found:  # no directory: try the AIDs we know
-        for hex_aid in AIDS:
-            if select(hcard, proto, bytes.fromhex(hex_aid)) is not None:
-                found.append((15, hex_aid, hex_aid))
-    if not found:
-        raise RuntimeError("No supported application on this card")
-    return [(label, aid) for _, label, aid in sorted(found, key=lambda f: f[0])]
+    fci = select(hcard, proto, LIVRET_AID)
+    if fci is None or emv.find_tag(fci, 0x84) != LIVRET_AID:
+        raise RuntimeError("Not a CNEP card")
+    return [("Livret Epargne", LIVRET_AID.hex().upper())]
 
 
 def supports_plaintext_pin(records):
