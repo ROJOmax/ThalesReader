@@ -1,4 +1,5 @@
 """Desktop PIN verification app. Keep verify_pin_ct700.py in the same folder."""
+import datetime
 import queue
 import threading
 import time
@@ -31,14 +32,61 @@ def wait_for_card(hctx, reader, cancel, timeout=60):
     raise RuntimeError("No card inserted")
 
 
-def select_application(hcard, proto):
-    for hex_aid in AIDS:
-        aid = bytes.fromhex(hex_aid)
-        apdu = bytes([0, 0xA4, 4, 0, len(aid)]) + aid + b"\x00"
-        fci, s1, s2 = emv.transmit(hcard, proto, apdu)
-        if (s1, s2) == (0x90, 0x00):
-            return fci
-    raise RuntimeError("No supported application on this card")
+def select(hcard, proto, name):
+    apdu = bytes([0, 0xA4, 4, 0, len(name)]) + name + b"\x00"
+    fci, s1, s2 = emv.transmit(hcard, proto, apdu)
+    return fci if (s1, s2) == (0x90, 0x00) else None
+
+
+def directory_entries(record):
+    """Yield every application entry (tag 61) in a directory record."""
+    body = emv.find_tag(record, 0x70) or b""
+    i = 0
+    while i + 1 < len(body):
+        tag, length = body[i], body[i + 1]
+        i += 2
+        if length == 0x81:
+            length = body[i]
+            i += 1
+        if tag == 0x61:
+            yield body[i:i + length]
+        i += length
+
+
+def list_applications(hcard, proto):
+    """Return [(label, aid_hex)], best priority first."""
+    found = []
+    fci = select(hcard, proto, b"1PAY.SYS.DDF01")
+    sfi = emv.find_tag(fci, 0x88) if fci else None
+    if sfi:
+        for rec in range(1, 17):
+            data, s1, s2 = emv.transmit(
+                hcard, proto, bytes([0, 0xB2, rec, (sfi[0] << 3) | 4, 0]))
+            if (s1, s2) != (0x90, 0x00):
+                break
+            for entry in directory_entries(data):
+                aid = emv.find_tag(entry, 0x4F)
+                if aid:
+                    label = (emv.find_tag(entry, 0x50) or b"").decode("latin-1")
+                    prio = (emv.find_tag(entry, 0x87) or b"\x0f")[0] & 0x0F
+                    found.append((prio or 15, label or aid.hex().upper(),
+                                  aid.hex().upper()))
+    if not found:  # no directory: try the AIDs we know
+        for hex_aid in AIDS:
+            if select(hcard, proto, bytes.fromhex(hex_aid)) is not None:
+                found.append((15, hex_aid, hex_aid))
+    if not found:
+        raise RuntimeError("No supported application on this card")
+    return [(label, aid) for _, label, aid in sorted(found, key=lambda f: f[0])]
+
+
+def supports_plaintext_pin(records):
+    for record in records:
+        cvm = emv.find_tag(record, 0x8E)
+        if cvm:  # 8 bytes of amounts, then 2-byte rules
+            return any(cvm[i] & 0x3F in (0x01, 0x03)
+                       for i in range(8, len(cvm) - 1, 2))
+    return False
 
 
 def read_records(hcard, proto, gpo):
@@ -73,7 +121,43 @@ def card_details(records):
     }
 
 
-def session(post, cancel, allow_last_try):
+def extra_details(fci, records):
+    """Return (operator fields, technical fields). No Track 1/2 data."""
+    def first(tag):
+        return next((v for d in [fci] + records if (v := emv.find_tag(d, tag))), b"")
+
+    def shown(tag):
+        return first(tag).hex().upper() or "-"
+
+    start, end = first(0x5F25).hex(), first(0x5F24).hex()  # YYMMDD
+    today = datetime.date.today().strftime("%y%m%d")
+    if not end:
+        validity = "-"
+    elif end < today:
+        validity = "EXPIRED"
+    elif start and start > today:
+        validity = "Not yet valid"
+    else:
+        validity = "Valid"
+    country = shown(0x5F28)
+    operator = {
+        "Validity": validity,
+        "Application": (first(0x9F12) or first(0x50)).decode("latin-1") or "-",
+        "Issuer country": "Algeria" if country == "0012" else country,
+    }
+    technical = {
+        "AID": shown(0x84),
+        "Valid from (YYMMDD)": start or "-",
+        "Card sequence number": shown(0x5F34),
+        "Currency": shown(0x9F42),
+        "Preferred language": first(0x5F2D).decode("latin-1") or "-",
+        "Service code": shown(0x5F30),
+        "Usage control": shown(0x9F07),
+    }
+    return operator, technical
+
+
+def session(post, cancel, confirmed=None, aid=None, ask_choice=False):
     """One complete attempt: detect, read, verify."""
     matches = [str(r) for r in readers() if "CT7" in str(r)]
     if not matches:
@@ -87,22 +171,44 @@ def session(post, cancel, allow_last_try):
         post("status", "Reading card, do not remove it...")
         emv.check(SCardBeginTransaction(hcard), "SCardBeginTransaction")
 
-        fci = select_application(hcard, proto)
-        gpo, s1, s2 = emv.transmit(hcard, proto, emv.build_gpo(fci))
+        apps = list_applications(hcard, proto)
+        if aid not in [a for _, a in apps]:
+            if ask_choice and len(apps) > 1:
+                return post("choose", apps)
+            aid = apps[0][1]
+        fci = select(hcard, proto, bytes.fromhex(aid))
+        if fci is None:
+            raise RuntimeError("Application refused (it may be blocked)")
+        command = emv.build_gpo(fci)
+        if proto == SCARD_PROTOCOL_T1:
+            command += b"\x00"
+        gpo, s1, s2 = emv.transmit(hcard, proto, command)
         if (s1, s2) != (0x90, 0x00):
             raise RuntimeError(f"GPO failed ({s1:02X}{s2:02X})")
-        post("details", card_details(list(read_records(hcard, proto, gpo))))
+        records = list(read_records(hcard, proto, gpo))
+        details = card_details(records)
+        operator, technical = extra_details(fci, records)
+        post("details", {**details, **operator})
+        atc, s1, s2 = emv.transmit(hcard, proto, bytes.fromhex("80CA9F3600"))
+        value = emv.find_tag(atc, 0x9F36) if (s1, s2) == (0x90, 0x00) else None
+        technical["Transaction counter"] = str(int.from_bytes(value, "big")) if value else "-"
+        post("tech", technical)
+        if not supports_plaintext_pin(records):
+            return post("error", "This card does not support offline plaintext PIN")
+        card = details["Card number"]
 
         data, s1, s2 = emv.transmit(hcard, proto, emv.GET_PIN_TRY_COUNTER)
         tries = data[3] if (s1, s2) == (0x90, 0x00) and len(data) >= 4 else None
+        post("details", {"PIN tries": "-" if tries is None else str(tries)})
         if tries == 0:
             return post("blocked", "PIN is blocked. Contact your bank.")
-        if tries == 1 and not allow_last_try:
-            return post("last", "Only 1 try left. A wrong PIN will block it.")
+        if tries in (1, None) and confirmed != card:
+            return post("last", "Only 1 try left. A wrong PIN will block it."
+                        if tries else "Try counter unreadable. A wrong PIN may block the card.")
 
         left = "" if tries is None else f" ({tries} tries left)"
         post("status", f"Enter your PIN on the reader and press OK{left}")
-        payload = emv.build_verify_payload(emv.VERIFY_TEMPLATE)
+        payload = emv.build_verify_payload(emv.VERIFY_TEMPLATE, 4, 12)
         rc, resp = SCardControl(hcard, emv.VERIFY_PIN_DIRECT_IOCTL, list(payload))
         emv.check(rc, "PIN entry")
         if len(resp) < 2:
@@ -130,10 +236,10 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Card PIN Verification")
-        self.geometry("520x330")
+        self.geometry("520x440")
         self.events = queue.Queue()
         self.cancel = threading.Event()
-        self.allow_last_try = False
+        self.confirmed = self.card = None
 
         self.status = tk.Label(self, text="Press Start to begin",
                                font=("Segoe UI", 13), wraplength=480)
@@ -155,16 +261,16 @@ class App(tk.Tk):
         self.events.put((kind, value))
 
     def start(self):
-        allow, self.allow_last_try = self.allow_last_try, False
+        confirmed, self.confirmed = self.confirmed, None
         self.cancel.clear()
         self.info.config(text="")
         self.button.config(state="disabled")
         self.cancel_button.config(state="normal")
-        threading.Thread(target=self.work, args=(allow,), daemon=True).start()
+        threading.Thread(target=self.work, args=(confirmed,), daemon=True).start()
 
-    def work(self, allow_last_try):
+    def work(self, confirmed):
         try:
-            session(self.post, self.cancel, allow_last_try)
+            session(self.post, self.cancel, confirmed)
         except Cancelled:
             self.post("error", "Cancelled")
         except Exception as exc:
@@ -178,7 +284,10 @@ class App(tk.Tk):
             if kind == "status":
                 self.show(value)
             elif kind == "details":
-                self.info.config(text="\n".join(f"{k:12}: {v}" for k, v in value.items()))
+                self.card = value.get("Card number", self.card)
+                lines = [f"{k:14}: {v}" for k, v in value.items()]
+                old = self.info.cget("text")
+                self.info.config(text="\n".join(([old] if old else []) + lines))
                 self.cancel_button.config(state="disabled")
             elif kind == "ok":
                 self.show(value, "green")
@@ -189,8 +298,8 @@ class App(tk.Tk):
                                    else "Start card insertion")
             elif kind == "last":
                 self.show(value, "darkorange")
-                self.button.config(text="Use my last try")
-                self.allow_last_try = True
+                self.button.config(text="Continue anyway")
+                self.confirmed = self.card
             elif kind == "done":
                 self.button.config(state="normal")
                 self.cancel_button.config(state="disabled")

@@ -8,18 +8,21 @@ from pin_app import Cancelled, session
 
 GREEN, RED, ORANGE, BLUE = "#16a34a", "#dc2626", "#d97706", "#2563eb"
 MUTED = ("gray40", "gray65")
-FIELDS = ("Cardholder", "Card number", "Expiry")
+FIELDS = ("Cardholder", "Card number", "Expiry", "Validity",
+          "Application", "Issuer country", "PIN tries")
 
 
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Card PIN Verification")
-        self.geometry("480x560")
-        self.minsize(440, 540)
+        self.geometry("560x680")
+        self.minsize(520, 660)
+        self.technical = {}
         self.events = queue.Queue()
         self.cancel = threading.Event()
-        self.allow_last_try = False
+        self.confirmed = self.card = self.aid = None
+        self.choices = None
 
         ctk.CTkLabel(self, text="PIN Verification",
                      font=("Segoe UI", 26, "bold")).pack(pady=(28, 2))
@@ -30,13 +33,20 @@ class App(ctk.CTk):
         card = ctk.CTkFrame(self, corner_radius=16)
         card.pack(fill="x", padx=28, pady=22)
         self.values = {}
-        for name in FIELDS:
-            ctk.CTkLabel(card, text=name.upper(), font=("Segoe UI", 11),
-                         text_color=MUTED).pack(anchor="w", padx=20, pady=(12, 0))
-            value = ctk.CTkLabel(card, text="—", font=("Consolas", 18))
-            value.pack(anchor="w", padx=20)
+        card.grid_columnconfigure((0, 1), weight=1)
+        for i, name in enumerate(FIELDS):
+            cell = ctk.CTkFrame(card, fg_color="transparent")
+            cell.grid(row=i // 2, column=i % 2, sticky="w", padx=20, pady=8)
+            ctk.CTkLabel(cell, text=name.upper(), font=("Segoe UI", 11),
+                         text_color=MUTED).pack(anchor="w")
+            value = ctk.CTkLabel(cell, text="—", font=("Consolas", 16),
+                                 wraplength=220, justify="left")
+            value.pack(anchor="w")
             self.values[name] = value
-        ctk.CTkFrame(card, height=8, fg_color="transparent").pack()
+        self.tech_button = ctk.CTkButton(
+            card, text="Technical details", height=28, state="disabled",
+            command=self.show_technical)
+        self.tech_button.grid(row=3, column=1, sticky="e", padx=20, pady=8)
 
         # Status banner and progress bar
         self.status = ctk.CTkLabel(
@@ -61,22 +71,50 @@ class App(ctk.CTk):
     def show(self, text, color=BLUE):
         self.status.configure(text=text, fg_color=color)
 
+    def show_technical(self):
+        window = ctk.CTkToplevel(self)
+        window.title("Technical details")
+        text = "\n".join(f"{k:22} {v}" for k, v in self.technical.items())
+        ctk.CTkLabel(window, text=text, font=("Consolas", 13),
+                     justify="left").pack(padx=24, pady=24)
+        window.after(200, window.lift)
+
     def post(self, kind, value):
         self.events.put((kind, value))
 
     def start(self):
-        allow, self.allow_last_try = self.allow_last_try, False
+        confirmed, self.confirmed = self.confirmed, None
+        self.clear_choices()
         self.cancel.clear()
         for label in self.values.values():
-            label.configure(text="—")
+            label.configure(text="—", text_color=("gray10", "gray90"))
+        self.tech_button.configure(state="disabled")
         self.button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self.progress.start()
-        threading.Thread(target=self.work, args=(allow,), daemon=True).start()
+        threading.Thread(target=self.work, args=(confirmed, self.aid), daemon=True).start()
 
-    def work(self, allow_last_try):
+    def clear_choices(self):
+        if self.choices:
+            self.choices.destroy()
+            self.choices = None
+
+    def show_choices(self, apps):
+        self.clear_choices()
+        self.choices = ctk.CTkFrame(self, fg_color="transparent")
+        self.choices.pack(fill="x", padx=28, before=self.button)
+        for label, aid in apps:
+            ctk.CTkButton(self.choices, text=label,
+                          command=lambda a=aid: self.pick(a)).pack(fill="x", pady=3)
+        self.geometry("480x680")
+
+    def pick(self, aid):
+        self.aid = aid
+        self.start()
+
+    def work(self, confirmed, aid):
         try:
-            session(self.post, self.cancel, allow_last_try)
+            session(self.post, self.cancel, confirmed, aid, ask_choice=True)
         except Cancelled:
             self.post("error", "Cancelled")
         except Exception as exc:
@@ -89,21 +127,33 @@ class App(ctk.CTk):
             kind, value = self.events.get()
             if kind == "status":
                 self.show(value)
+            elif kind == "tech":
+                self.technical = value
+                self.tech_button.configure(state="normal")
+            elif kind == "choose":
+                self.show("Choose an application, keep the card inserted")
+                self.show_choices(value)
             elif kind == "details":
+                self.card = value.get("Card number", self.card)
                 for name, text in value.items():
                     self.values[name].configure(text=text)
+                    if text in ("EXPIRED", "Not yet valid"):
+                        self.values[name].configure(text_color=RED)
                 self.cancel_button.configure(state="disabled")
             elif kind == "ok":
+                self.aid = None
                 self.show("✓  " + value, GREEN)
                 self.button.configure(text="Start card insertion")
             elif kind in ("wrong", "blocked", "error"):
+                if kind != "wrong":
+                    self.aid = None
                 self.show("✕  " + value, RED)
                 self.button.configure(
                     text="Try again" if kind == "wrong" else "Start card insertion")
             elif kind == "last":
                 self.show(value, ORANGE)
-                self.button.configure(text="Use my last try")
-                self.allow_last_try = True
+                self.button.configure(text="Continue anyway")
+                self.confirmed = self.card
             elif kind == "done":
                 self.progress.stop()
                 self.progress.set(0)

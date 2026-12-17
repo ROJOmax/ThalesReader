@@ -58,7 +58,8 @@ def transmit(hcard, proto, apdu: bytes) -> tuple[bytes, int, int]:
     return bytes(buf[:-2]), buf[-2], buf[-1]
 
 
-def build_verify_payload(apdu: bytes) -> bytes:
+def build_verify_payload(apdu: bytes, min_digits: int = PIN_DIGITS,
+                         max_digits: int = PIN_DIGITS) -> bytes:
     header = struct.pack(
         "<BBBBBHBBHB3sI",
         30,                                # bTimerOut
@@ -66,7 +67,7 @@ def build_verify_payload(apdu: bytes) -> bytes:
         0x89,                              # bmFormatString: BCD, offset 1 byte
         0x47,                              # bmPINBlockString: 4-bit length, 7 bytes
         0x04,                              # bmPINLengthFormat: bit offset 4
-        (PIN_DIGITS << 8) | PIN_DIGITS,    # wPINMaxExtraDigit: min/max
+        (min_digits << 8) | max_digits,    # wPINMaxExtraDigit: min/max
         0x02,                              # bEntryValidationCondition: OK key
         0x01,                              # bNumberMessage
         0x0409,                            # wLangId
